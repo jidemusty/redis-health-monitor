@@ -8,7 +8,7 @@ import (
 	"os"
 )
 
-// redisAddrFromEnv returns the configured Redis addresses from REDIS_ADDRS.
+// redisAddrsFromEnv returns the configured Redis addresses from REDIS_ADDRS.
 // It returns an error if the variable is unset or blank.
 func redisAddrsFromEnv() ([]string, error) {
 	addrs, err := parseRedisAddrs(os.Getenv("REDIS_ADDRS"))
