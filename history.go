@@ -9,9 +9,9 @@ import (
 )
 
 type Measurement struct {
-	InstanceName    string
-	CollectedAt     time.Time
-	UsedMemoryBytes int64
+	InstanceName    string    `json:"instanceName"`
+	CollectedAt     time.Time `json:"collectedAt"`
+	UsedMemoryBytes int64     `json:"usedMemoryBytes"`
 }
 
 // queryMeasurements returns the readings for one instance with
