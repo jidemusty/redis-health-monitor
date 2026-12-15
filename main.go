@@ -2,14 +2,18 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 )
+
+const redisAddr = "127.0.0.1:6379"
 
 func parseUsedMemory(report string) (int64, error) {
 	for _, line := range strings.Split(report, "\n") {
@@ -31,13 +35,20 @@ func parseUsedMemory(report string) (int64, error) {
 }
 
 func run() error {
+	url := os.Getenv("DATABASE_URL")
+	if url == "" {
+		return errors.New("DATABASE_URL is not set")
+	}
+
+	ctx := context.Background()
+
 	client := redis.NewClient(&redis.Options{
-		Addr: "127.0.0.1:6379",
+		Addr: redisAddr,
 	})
 
 	defer client.Close()
 
-	report, err := client.Info(context.Background(), "memory").Result()
+	report, err := client.Info(ctx, "memory").Result()
 	if err != nil {
 		return err
 	}
@@ -47,7 +58,24 @@ func run() error {
 		return err
 	}
 
-	fmt.Printf("%s used_memory=%d\n", time.Now().UTC().Format(time.RFC3339), used)
+	now := time.Now().UTC()
+
+	pool, err := pgxpool.New(ctx, url)
+	if err != nil {
+		return fmt.Errorf("open postgres pool: %w", err)
+	}
+	defer pool.Close()
+
+	_, err = pool.Exec(ctx,
+		`INSERT INTO measurements (instance_name, collected_at, used_memory_bytes)
+		 VALUES ($1, $2, $3)`,
+		redisAddr, now, used,
+	)
+	if err != nil {
+		return fmt.Errorf("insert measurement: %w", err)
+	}
+
+	fmt.Printf("%s used_memory=%d\n", now.Format(time.RFC3339), used)
 	return nil
 }
 
