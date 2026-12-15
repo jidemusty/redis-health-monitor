@@ -80,7 +80,18 @@ func run() error {
 }
 
 func main() {
-	if err := run(); err != nil {
+	var err error
+
+	switch {
+	case len(os.Args) == 1:
+		err = run()
+	case len(os.Args) == 2 && os.Args[1] == "serve":
+		err = serve()
+	default:
+		err = fmt.Errorf("unknown arguments %q: expected no arguments (collect) or \"serve\"",
+			strings.Join(os.Args[1:], " "))
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
