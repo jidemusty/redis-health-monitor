@@ -52,6 +52,11 @@ func serve() error {
 		return errors.New("DATABASE_URL is not set")
 	}
 
+	addr, err := redisAddrFromEnv()
+	if err != nil {
+		return err
+	}
+
 	ctx := context.Background()
 
 	pool, err := pgxpool.New(ctx, url)
@@ -71,6 +76,7 @@ func serve() error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", healthz)
 	mux.HandleFunc("GET /api/measurements", measurementsHandler(pool))
+	mux.HandleFunc("GET /api/instances", instancesHandler(addr))
 
 	srv := &http.Server{
 		Addr:              listenAddr,

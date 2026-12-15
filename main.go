@@ -13,8 +13,6 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-const redisAddr = "127.0.0.1:6379"
-
 func parseUsedMemory(report string) (int64, error) {
 	for _, line := range strings.Split(report, "\n") {
 		line = strings.TrimSpace(line)
@@ -40,10 +38,15 @@ func run() error {
 		return errors.New("DATABASE_URL is not set")
 	}
 
+	addr, err := redisAddrFromEnv()
+	if err != nil {
+		return err
+	}
+
 	ctx := context.Background()
 
 	client := redis.NewClient(&redis.Options{
-		Addr: redisAddr,
+		Addr: addr,
 	})
 
 	defer client.Close()
@@ -69,7 +72,7 @@ func run() error {
 	_, err = pool.Exec(ctx,
 		`INSERT INTO measurements (instance_name, collected_at, used_memory_bytes)
 		 VALUES ($1, $2, $3)`,
-		redisAddr, now, used,
+		addr, now, used,
 	)
 	if err != nil {
 		return fmt.Errorf("insert measurement: %w", err)
