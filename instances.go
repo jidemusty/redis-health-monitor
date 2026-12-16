@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // freshWindow is how recent an instance's last success must be to count as fresh.
@@ -62,4 +65,85 @@ func instancesHandler(addrs []string) http.HandlerFunc {
 			log.Printf("encode instances: %v", err)
 		}
 	}
+}
+
+// InstanceStatus is the status of one configured instance, as returned to API
+// clients. The nullable fields are JSON null when there is nothing to report,
+// for example before the first attempt.
+type InstanceStatus struct {
+	InstanceName  string     `json:"instanceName"`
+	LastAttemptAt *time.Time `json:"lastAttemptAt"`
+	LastSuccessAt *time.Time `json:"lastSuccessAt"`
+	LastError     *string    `json:"lastError"`
+	Freshness     string     `json:"freshness"`
+}
+
+// queryInstanceStatuses returns one InstanceStatus per configured address, in
+// the order of addrs. It reads all known rows with a single query, so the
+// number of database round trips does not grow with the number of instances.
+// An address with no row is still listed, with null status fields and
+// freshness "unavailable". now is used to compute freshness.
+func queryInstanceStatuses(ctx context.Context, pool *pgxpool.Pool, addrs []string, now time.Time) ([]InstanceStatus, error) {
+	if len(addrs) == 0 {
+		return []InstanceStatus{}, nil
+	}
+
+	// ANY($1::text[]) matches every name in the array, and only those names:
+	// rows for instances that are not configured are never read.
+	rows, err := pool.Query(ctx,
+		`SELECT instance_name, last_attempt_at, last_success_at, last_error
+		 FROM instance_status
+		 WHERE instance_name = ANY($1::text[])`,
+		addrs,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query instance status: %w", err)
+	}
+	defer rows.Close()
+
+	found := make(map[string]InstanceStatus, len(addrs))
+	for rows.Next() {
+		var (
+			name        string
+			lastAttempt time.Time
+			lastSuccess *time.Time
+			lastError   *string
+		)
+		if err := rows.Scan(&name, &lastAttempt, &lastSuccess, &lastError); err != nil {
+			return nil, fmt.Errorf("scan instance status: %w", err)
+		}
+		lastAttempt = lastAttempt.UTC()
+		if lastSuccess != nil {
+			utc := lastSuccess.UTC()
+			lastSuccess = &utc
+		}
+		found[name] = InstanceStatus{
+			InstanceName:  name,
+			LastAttemptAt: &lastAttempt,
+			LastSuccessAt: lastSuccess,
+			LastError:     lastError,
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read instance status: %w", err)
+	}
+
+	return assembleStatuses(addrs, found, now), nil
+}
+
+// assembleStatuses builds the response by walking addrs in order, so the
+// output order follows the configuration, not the order the database returned
+// rows in. It needs no database, which keeps it easy to test.
+func assembleStatuses(addrs []string, found map[string]InstanceStatus, now time.Time) []InstanceStatus {
+	statuses := make([]InstanceStatus, 0, len(addrs)) // non-nil, so JSON gets [] and not null
+	for _, addr := range addrs {
+		s, ok := found[addr]
+		if !ok {
+			// Configured but never attempted: no row yet.
+			s = InstanceStatus{InstanceName: addr}
+		}
+		s.Freshness = instanceFreshness(s.LastSuccessAt, now)
+		statuses = append(statuses, s)
+	}
+	return statuses
 }

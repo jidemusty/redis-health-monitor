@@ -1,7 +1,10 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestRedisAddrsFromEnv(t *testing.T) {
@@ -100,43 +105,190 @@ func TestInstancesHandler_ReturnsAllAddrsEvenIfRedisIsDown(t *testing.T) {
 }
 
 func TestInstanceFreshness(t *testing.T) {
-	now := time.Date(2026, 12, 15, 20, 0, 0, 0, time.UTC)
-	recent := now.Add(-44 * time.Second)
-	atBoundary := now.Add(-45 * time.Second)
-	stale := now.Add(-45*time.Second - time.Nanosecond)
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	ago := func(d time.Duration) *time.Time {
+		ts := now.Add(-d)
+		return &ts
+	}
+	// The same instant as 40 seconds ago, written in another time zone.
+	otherZone := now.Add(-40 * time.Second).In(time.FixedZone("IST", 5*3600+1800))
 
 	tests := []struct {
-		name          string
-		lastSuccessAt *time.Time
-		want          string
+		name string
+		last *time.Time
+		want string
 	}{
-		{
-			name: "no successful collection",
-			want: "unavailable",
-		},
-		{
-			name:          "recent successful collection",
-			lastSuccessAt: &recent,
-			want:          "fresh",
-		},
-		{
-			name:          "exactly at stale threshold",
-			lastSuccessAt: &atBoundary,
-			want:          "fresh",
-		},
-		{
-			name:          "older than stale threshold",
-			lastSuccessAt: &stale,
-			want:          "stale",
-		},
+		{"no success yet", nil, "unavailable"},
+		{"just now", ago(0), "fresh"},
+		{"10 seconds ago", ago(10 * time.Second), "fresh"},
+		{"just under the window", ago(45*time.Second - time.Nanosecond), "fresh"},
+		{"exactly 45 seconds ago", ago(45 * time.Second), "fresh"},
+		{"just over the window", ago(45*time.Second + time.Nanosecond), "stale"},
+		{"46 seconds ago", ago(46 * time.Second), "stale"},
+		{"10 minutes ago", ago(10 * time.Minute), "stale"},
+		{"a day ago", ago(24 * time.Hour), "stale"},
+		{"slightly in the future (clock skew)", ago(-5 * time.Second), "fresh"},
+		{"same instant in another time zone", &otherZone, "fresh"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := instanceFreshness(tt.lastSuccessAt, now); got != tt.want {
-				t.Errorf("instanceFreshness(%v, %s) = %q, want %q",
-					tt.lastSuccessAt, now, got, tt.want)
+			if got := instanceFreshness(tt.last, now); got != tt.want {
+				t.Errorf("instanceFreshness() = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestAssembleStatuses_FollowsConfigOrderAndFillsGaps(t *testing.T) {
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	success := now.Add(-30 * time.Second)
+	attempt := now.Add(-10 * time.Second)
+	oldSuccess := now.Add(-5 * time.Minute)
+
+	// The "database" returns rows for C and A only, in a different order than configured.
+	found := map[string]InstanceStatus{
+		"c:3": {InstanceName: "c:3", LastAttemptAt: &oldSuccess, LastSuccessAt: &oldSuccess},
+		"a:1": {InstanceName: "a:1", LastAttemptAt: &attempt, LastSuccessAt: &success, LastError: ptrTo("connection refused")},
+	}
+
+	got := assembleStatuses([]string{"a:1", "b:2", "c:3"}, found, now)
+
+	if len(got) != 3 {
+		t.Fatalf("got %d statuses, want 3: %+v", len(got), got)
+	}
+	names := []string{got[0].InstanceName, got[1].InstanceName, got[2].InstanceName}
+	if want := []string{"a:1", "b:2", "c:3"}; !slices.Equal(names, want) {
+		t.Errorf("order = %v, want %v", names, want)
+	}
+
+	// A: has a row; the latest attempt failed, the earlier success is 30s old.
+	if got[0].Freshness != "fresh" {
+		t.Errorf("a freshness = %q, want fresh", got[0].Freshness)
+	}
+	if got[0].LastError == nil || *got[0].LastError != "connection refused" {
+		t.Errorf("a lastError = %v, want connection refused", got[0].LastError)
+	}
+
+	// B: no row.
+	if b := got[1]; b.LastAttemptAt != nil || b.LastSuccessAt != nil || b.LastError != nil || b.Freshness != "unavailable" {
+		t.Errorf("b = %+v, want null fields and unavailable", b)
+	}
+
+	// C: has a row, last success 5 minutes ago.
+	if got[2].Freshness != "stale" {
+		t.Errorf("c freshness = %q, want stale", got[2].Freshness)
+	}
+}
+
+func TestAssembleStatuses_NoAddressesIsEmptyNotNil(t *testing.T) {
+	got := assembleStatuses(nil, nil, time.Now())
+	if got == nil || len(got) != 0 {
+		t.Errorf("assembleStatuses(nil) = %#v, want an empty non-nil slice", got)
+	}
+	b, err := json.Marshal(got)
+	if err != nil || string(b) != "[]" {
+		t.Errorf("JSON = %s (err %v), want []", b, err)
+	}
+}
+
+func TestInstanceStatus_JSONUsesNullForMissingFields(t *testing.T) {
+	b, err := json.Marshal(InstanceStatus{InstanceName: "b:2", Freshness: "unavailable"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"instanceName":"b:2","lastAttemptAt":null,"lastSuccessAt":null,"lastError":null,"freshness":"unavailable"}`
+	if string(b) != want {
+		t.Errorf("JSON = %s, want %s", b, want)
+	}
+}
+
+func TestQueryInstanceStatuses(t *testing.T) {
+	url := os.Getenv("DATABASE_URL")
+	if url == "" {
+		t.Skip("DATABASE_URL not set; skipping Postgres integration test")
+	}
+
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, url)
+	if err != nil {
+		t.Fatalf("open pool: %v", err)
+	}
+	t.Cleanup(pool.Close) // registered first, so it runs last
+
+	// Unique names, so this test never touches real or parallel data.
+	prefix := fmt.Sprintf("test-inst-%d", time.Now().UnixNano())
+	failing := prefix + "-failing"       // has a row: success, then a failed attempt
+	missing := prefix + "-missing"       // configured but has no row
+	stale := prefix + "-stale"           // has a row: only an old success
+	unconfigured := prefix + "-unconfig" // has a row but is not in the config list
+	all := []string{failing, missing, stale, unconfigured}
+
+	// Registered before any insert, so rows are removed even if a step fails.
+	t.Cleanup(func() {
+		_, err := pool.Exec(context.Background(),
+			`DELETE FROM instance_status WHERE instance_name = ANY($1::text[])`, all)
+		if err != nil {
+			t.Errorf("cleanup test rows: %v", err)
+		}
+	})
+
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	successAt := now.Add(-30 * time.Second)
+	failedAt := now.Add(-10 * time.Second)
+	staleAt := now.Add(-5 * time.Minute)
+
+	record := func(instance string, at time.Time, cerr error) {
+		t.Helper()
+		if err := recordInstanceStatus(ctx, pool, instance, at, cerr); err != nil {
+			t.Fatalf("record status for %s: %v", instance, err)
+		}
+	}
+	record(failing, successAt, nil)
+	record(failing, failedAt, errors.New("connection refused"))
+	record(stale, staleAt, nil)
+	record(unconfigured, successAt, nil)
+
+	// Configured order is deliberately not the order the rows were inserted in.
+	configured := []string{stale, missing, failing}
+
+	got, err := queryInstanceStatuses(ctx, pool, configured, now)
+	if err != nil {
+		t.Fatalf("queryInstanceStatuses: %v", err)
+	}
+
+	// Exactly the configured instances, in configured order; the unconfigured row is not read.
+	if len(got) != 3 {
+		t.Fatalf("got %d statuses, want 3: %+v", len(got), got)
+	}
+	names := []string{got[0].InstanceName, got[1].InstanceName, got[2].InstanceName}
+	if !slices.Equal(names, configured) {
+		t.Errorf("order = %v, want %v", names, configured)
+	}
+
+	// stale: an old success and no error.
+	if s := got[0]; s.Freshness != "stale" || s.LastError != nil ||
+		s.LastSuccessAt == nil || !s.LastSuccessAt.Equal(staleAt) {
+		t.Errorf("stale = %+v, want stale with success at %s and no error", s, staleAt)
+	}
+
+	// missing: no row, so null fields and unavailable.
+	if m := got[1]; m.LastAttemptAt != nil || m.LastSuccessAt != nil || m.LastError != nil || m.Freshness != "unavailable" {
+		t.Errorf("missing = %+v, want null fields and unavailable", m)
+	}
+
+	// failing: latest attempt failed, the earlier success is kept, error preserved.
+	f := got[2]
+	if f.LastAttemptAt == nil || !f.LastAttemptAt.Equal(failedAt) {
+		t.Errorf("failing lastAttemptAt = %v, want %s", f.LastAttemptAt, failedAt)
+	}
+	if f.LastSuccessAt == nil || !f.LastSuccessAt.Equal(successAt) {
+		t.Errorf("failing lastSuccessAt = %v, want %s", f.LastSuccessAt, successAt)
+	}
+	if f.LastError == nil || *f.LastError != "connection refused" {
+		t.Errorf("failing lastError = %v, want connection refused", f.LastError)
+	}
+	if f.Freshness != "fresh" {
+		t.Errorf("failing freshness = %q, want fresh (success was 30s ago; the error does not matter)", f.Freshness)
 	}
 }
