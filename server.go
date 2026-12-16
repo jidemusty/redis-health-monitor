@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -17,6 +18,15 @@ import (
 
 const listenAddr = "127.0.0.1:8080"
 
+// healthz is a liveness check: it only shows that this HTTP server is
+// responding. It does not check Redis or PostgreSQL, so a 200 here does not
+// mean those dependencies are healthy.
+func healthz(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusOK)
+	fmt.Fprint(w, "ok")
+}
+
+// measurementsHandler serves GET /api/measurements?instance=&from=&to=.
 func measurementsHandler(pool *pgxpool.Pool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		instance, from, to, err := parseHistoryQuery(r.URL.Query())
@@ -25,8 +35,10 @@ func measurementsHandler(pool *pgxpool.Pool) http.HandlerFunc {
 			return
 		}
 
+		// r.Context() is canceled if the client disconnects, which also cancels the query.
 		measurements, err := queryMeasurements(r.Context(), pool, instance, from, to)
 		if err != nil {
+			// Log the detail; don't leak database internals to the client.
 			log.Printf("query measurements: %v", err)
 			http.Error(w, "internal server error", http.StatusInternalServerError)
 			return
@@ -34,17 +46,10 @@ func measurementsHandler(pool *pgxpool.Pool) http.HandlerFunc {
 
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(measurements); err != nil {
+			// The status line is already sent, so all we can do is log.
 			log.Printf("encode measurements: %v", err)
 		}
 	}
-}
-
-// healthz is a liveness check: it only shows that this HTTP server is
-// responding. It does not check Redis or PostgreSQL, so a 200 here does not
-// mean those dependencies are healthy.
-func healthz(w http.ResponseWriter, r *http.Request) {
-	w.WriteHeader(http.StatusOK)
-	fmt.Fprint(w, "ok")
 }
 
 // shutdownGrace is how long in-flight requests get to finish after a stop signal.
@@ -84,7 +89,40 @@ func runServer(ctx context.Context, srv *http.Server, grace time.Duration) error
 	return nil
 }
 
-// serve runs the HTTP server until it fails, and returns that error.
+// collectInterval is how often the background collector starts a new round.
+const collectInterval = 15 * time.Second
+
+// runService runs the HTTP server and the periodic collector together, and
+// returns only after both have stopped.
+//
+// Both share one child context of ctx. When the server returns, for any reason
+// (a stop signal, or failing to start at all), that context is canceled so the
+// collector stops, and runService waits for the collector goroutine to finish.
+// The caller can therefore close shared resources, such as the database pool,
+// as soon as runService returns, knowing nothing is still using them.
+//
+// The result is the server's: nil after a normal shutdown, an error otherwise.
+func runService(ctx context.Context, srv *http.Server, grace, interval time.Duration, collect func(context.Context) error) error {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		collectPeriodically(runCtx, interval, collect)
+	}()
+
+	err := runServer(runCtx, srv, grace)
+
+	cancel()  // stop the collector and abort any check still running
+	wg.Wait() // wait until it has really finished
+	return err
+}
+
+// serve opens the database pool, then runs the HTTP server and the periodic
+// collector until the server fails or the process is told to stop (Ctrl+C or
+// SIGTERM), and returns any error.
 func serve() error {
 	url := os.Getenv("DATABASE_URL")
 	if url == "" {
@@ -126,7 +164,16 @@ func serve() error {
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-	// pool.Close is deferred above, so it runs only after runServer returns,
-	// that is, after in-flight requests have finished or the grace period ended.
-	return runServer(ctx, srv, shutdownGrace)
+	// Each round checks every configured instance, at most two at a time.
+	// The context passed in is canceled on shutdown, which aborts running checks.
+	round := func(ctx context.Context) error {
+		return collectAll(addrs, func(addr string) error {
+			return collectOne(ctx, pool, addr)
+		})
+	}
+
+	// pool.Close is deferred above, so it runs only after runService returns:
+	// after in-flight requests finished (or the grace period ended) and after
+	// the collector goroutine has stopped.
+	return runService(ctx, srv, shutdownGrace, collectInterval, round)
 }
