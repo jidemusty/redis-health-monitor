@@ -32,14 +32,21 @@ func parseUsedMemory(report string) (int64, error) {
 	return 0, fmt.Errorf("used_memory not found in report")
 }
 
-// checkTimeout is the most time one instance's check (Redis read plus insert)
-// may take before it is abandoned and the loop moves on.
-const checkTimeout = 5 * time.Second
+const (
+	// checkTimeout is the most time one instance's check (Redis read plus
+	// measurement insert) may take before it is abandoned and the loop moves on.
+	checkTimeout = 5 * time.Second
 
-// collectOne checks a single Redis instance and stores its reading.
-func collectOne(ctx context.Context, pool *pgxpool.Pool, addr string) error {
-	// Give this check its own deadline, released when the check returns.
-	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
+	// statusTimeout bounds the instance_status write that follows every check.
+	statusTimeout = 2 * time.Second
+)
+
+// checkInstance reads used_memory from one Redis instance and stores the
+// measurement. The Redis read and the insert share one check context with its
+// own deadline, derived from ctx, so a slow instance is abandoned after
+// checkTimeout without canceling ctx itself.
+func checkInstance(ctx context.Context, pool *pgxpool.Pool, addr string) error {
+	checkCtx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
 
 	client := redis.NewClient(&redis.Options{
@@ -47,7 +54,7 @@ func collectOne(ctx context.Context, pool *pgxpool.Pool, addr string) error {
 	})
 	defer client.Close()
 
-	report, err := client.Info(ctx, "memory").Result()
+	report, err := client.Info(checkCtx, "memory").Result()
 	if err != nil {
 		return err
 	}
@@ -57,20 +64,42 @@ func collectOne(ctx context.Context, pool *pgxpool.Pool, addr string) error {
 		return err
 	}
 
-	// One timestamp, taken when we measured, used for both the row and the print.
-	now := time.Now().UTC()
+	// Taken when we measured, used for both the row and the print.
+	measuredAt := time.Now().UTC()
 
-	_, err = pool.Exec(ctx,
+	_, err = pool.Exec(checkCtx,
 		`INSERT INTO measurements (instance_name, collected_at, used_memory_bytes)
 		 VALUES ($1, $2, $3)`,
-		addr, now, used,
+		addr, measuredAt, used,
 	)
 	if err != nil {
 		return fmt.Errorf("insert measurement: %w", err)
 	}
 
-	fmt.Printf("%s instance=%s used_memory=%d\n", now.Format(time.RFC3339), addr, used)
+	fmt.Printf("%s instance=%s used_memory=%d\n", measuredAt.Format(time.RFC3339), addr, used)
 	return nil
+}
+
+// collectOne checks one Redis instance, then records the outcome, success or
+// failure, in instance_status. ctx is the parent (service) context.
+//
+// The check and the status write get separate contexts derived from ctx. A
+// check that times out cancels only its own context, so the status write can
+// still record the failure. If ctx itself is canceled (shutdown), both are
+// canceled, which is preferable to doing database work after shutdown.
+//
+// It returns the collection error and the status-write error joined, so
+// neither hides the other. Both are nil if everything worked.
+func collectOne(ctx context.Context, pool *pgxpool.Pool, addr string) error {
+	attemptedAt := time.Now().UTC()
+
+	collectErr := checkInstance(ctx, pool, addr)
+
+	statusCtx, cancel := context.WithTimeout(ctx, statusTimeout)
+	defer cancel()
+	statusErr := recordInstanceStatus(statusCtx, pool, addr, attemptedAt, collectErr)
+
+	return errors.Join(collectErr, statusErr)
 }
 
 func run() error {

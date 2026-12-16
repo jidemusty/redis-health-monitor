@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"testing"
 	"time"
@@ -26,6 +27,18 @@ func ptrTo[T any](v T) *T { return &v }
 func newStatusTestInstance(t *testing.T) (context.Context, *pgxpool.Pool, string) {
 	t.Helper()
 
+	ctx, pool := newStatusTestPool(t)
+
+	// Unique name so this test never touches real or parallel data.
+	instance := fmt.Sprintf("test-status-%d", time.Now().UnixNano())
+	cleanupStatusTestInstance(t, pool, instance)
+
+	return ctx, pool, instance
+}
+
+func newStatusTestPool(t *testing.T) (context.Context, *pgxpool.Pool) {
+	t.Helper()
+
 	url := os.Getenv("DATABASE_URL")
 	if url == "" {
 		t.Skip("DATABASE_URL not set; skipping Postgres integration test")
@@ -38,19 +51,26 @@ func newStatusTestInstance(t *testing.T) (context.Context, *pgxpool.Pool, string
 	}
 	t.Cleanup(pool.Close) // registered first, so it runs last
 
-	// Unique name, so this test never touches real or parallel data.
-	instance := fmt.Sprintf("test-status-%d", time.Now().UnixNano())
+	return ctx, pool
+}
 
-	// Registered before any insert, so the row is removed even if a step fails.
+func cleanupStatusTestInstance(t *testing.T, pool *pgxpool.Pool, instance string) {
+	t.Helper()
+
+	// Registered before any insert, so rows are removed even if a step fails.
 	t.Cleanup(func() {
 		_, err := pool.Exec(context.Background(),
+			`DELETE FROM measurements WHERE instance_name = $1`, instance)
+		if err != nil {
+			t.Errorf("cleanup test measurements: %v", err)
+		}
+
+		_, err = pool.Exec(context.Background(),
 			`DELETE FROM instance_status WHERE instance_name = $1`, instance)
 		if err != nil {
 			t.Errorf("cleanup test row: %v", err)
 		}
 	})
-
-	return ctx, pool, instance
 }
 
 func readStatus(t *testing.T, ctx context.Context, pool *pgxpool.Pool, instance string) statusRow {
@@ -159,4 +179,45 @@ func TestRecordInstanceStatus_FirstAttemptFailsLeavesSuccessNull(t *testing.T) {
 		t.Fatalf("record first success: %v", err)
 	}
 	assertStatus(t, "after first success", readStatus(t, ctx, pool, instance), t2, &t2, nil)
+}
+
+func TestCollectOne_RecordsRedisFailure(t *testing.T) {
+	ctx, pool := newStatusTestPool(t)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen for an unused Redis address: %v", err)
+	}
+	addr := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatalf("close unused Redis address: %v", err)
+	}
+	cleanupStatusTestInstance(t, pool, addr)
+
+	startedAt := time.Now().UTC()
+	err = collectOne(ctx, pool, addr)
+	if err == nil {
+		t.Fatal("collectOne returned nil for an unreachable Redis instance")
+	}
+
+	got := readStatus(t, ctx, pool, addr)
+	if got.lastAttemptAt.Before(startedAt) || got.lastAttemptAt.After(time.Now().UTC()) {
+		t.Errorf("last_attempt_at = %s, want a time during the collection attempt", got.lastAttemptAt)
+	}
+	if got.lastSuccessAt != nil {
+		t.Errorf("last_success_at = %s, want NULL", got.lastSuccessAt)
+	}
+	if got.lastError == nil || *got.lastError == "" {
+		t.Errorf("last_error = %v, want the Redis failure", got.lastError)
+	}
+
+	var measurementCount int
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM measurements WHERE instance_name = $1`, addr,
+	).Scan(&measurementCount); err != nil {
+		t.Fatalf("count measurements: %v", err)
+	}
+	if measurementCount != 0 {
+		t.Errorf("measurements = %d, want 0 after a Redis failure", measurementCount)
+	}
 }
