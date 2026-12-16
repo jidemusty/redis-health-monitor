@@ -157,23 +157,28 @@ func serve() error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", healthz)
 	mux.HandleFunc("GET /api/measurements", measurementsHandler(pool))
-	mux.HandleFunc("GET /api/instances", instancesHandler(addrs))
+	mux.HandleFunc("GET /api/instances", instancesHandler(pool, addrs))
 
 	srv := &http.Server{
 		Addr:              listenAddr,
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
+
+	// One long-lived client per instance, so connections are reused between rounds.
+	// Deferred after pool.Close, so these close first, and both close only after
+	// runService has returned, that is, after the collector has stopped.
+	clients := newRedisClients(addrs)
+	defer closeRedisClients(clients)
+
 	// Each round checks every configured instance, at most two at a time.
 	// The context passed in is canceled on shutdown, which aborts running checks.
 	round := func(ctx context.Context) error {
-		return collectAll(addrs, func(addr string) error {
-			return collectOne(ctx, pool, addr)
-		})
+		return collectRound(ctx, pool, clients, addrs)
 	}
 
-	// pool.Close is deferred above, so it runs only after runService returns:
-	// after in-flight requests finished (or the grace period ended) and after
-	// the collector goroutine has stopped.
+	// The deferred closes above run only after runService returns: after
+	// in-flight requests finished (or the grace period ended) and after the
+	// collector goroutine has stopped.
 	return runService(ctx, srv, shutdownGrace, collectInterval, round)
 }

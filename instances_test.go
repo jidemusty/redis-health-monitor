@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -72,21 +71,18 @@ func TestRedisAddrsFromEnv(t *testing.T) {
 	})
 }
 
-func TestInstancesHandler_ReturnsAllAddrsEvenIfRedisIsDown(t *testing.T) {
-	addrs := []string{"127.0.0.1:6399", "127.0.0.1:6398"}
-
-	// Make the premise explicit: nothing should be listening on these addresses.
-	for _, addr := range addrs {
-		if conn, err := net.DialTimeout("tcp", addr, 200*time.Millisecond); err == nil {
-			conn.Close()
-			t.Skipf("something is listening on %s; this test needs it unreachable", addr)
-		}
+func TestInstancesHandler_ReturnsSavedAndMissingStatuses(t *testing.T) {
+	ctx, pool, instance := newStatusTestInstance(t)
+	failedAt := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	if err := recordInstanceStatus(ctx, pool, instance, failedAt, errors.New("connection refused")); err != nil {
+		t.Fatalf("record status: %v", err)
 	}
+	missing := instance + "-missing"
 
 	req := httptest.NewRequest(http.MethodGet, "/api/instances", nil)
 	rec := httptest.NewRecorder()
 
-	instancesHandler(addrs).ServeHTTP(rec, req)
+	instancesHandler(pool, []string{missing, instance}).ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
@@ -95,12 +91,40 @@ func TestInstancesHandler_ReturnsAllAddrsEvenIfRedisIsDown(t *testing.T) {
 		t.Errorf("Content-Type = %q, want %q", ct, "application/json")
 	}
 
-	var got []string
+	var got []InstanceStatus
 	if err := json.NewDecoder(rec.Body).Decode(&got); err != nil {
 		t.Fatalf("decode body: %v", err)
 	}
-	if !slices.Equal(got, addrs) {
-		t.Errorf("body = %v, want %v", got, addrs)
+	if len(got) != 2 {
+		t.Fatalf("got %d statuses, want 2", len(got))
+	}
+	if want := (InstanceStatus{InstanceName: missing, Freshness: "unavailable"}); got[0] != want {
+		t.Errorf("missing status = %+v, want %+v", got[0], want)
+	}
+	if failed := got[1]; failed.InstanceName != instance ||
+		failed.LastAttemptAt == nil || !failed.LastAttemptAt.Equal(failedAt) ||
+		failed.LastSuccessAt != nil || failed.LastError == nil || *failed.LastError != "connection refused" ||
+		failed.Freshness != "unavailable" {
+		t.Errorf("saved status = %+v, want recorded failure for %s with no success", failed, instance)
+	}
+}
+
+func TestInstancesHandler_ReturnsGenericErrorWhenQueryFails(t *testing.T) {
+	pool, err := pgxpool.New(context.Background(), "postgres://monitor@127.0.0.1:5433/redis_health?pool_min_conns=0")
+	if err != nil {
+		t.Fatalf("create pool: %v", err)
+	}
+	pool.Close()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/instances", nil)
+	rec := httptest.NewRecorder()
+	instancesHandler(pool, []string{"redis:6379"}).ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusInternalServerError)
+	}
+	if got, want := rec.Body.String(), "internal server error\n"; got != want {
+		t.Errorf("body = %q, want %q", got, want)
 	}
 }
 

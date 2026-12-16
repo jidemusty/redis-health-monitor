@@ -193,9 +193,11 @@ func TestCollectOne_RecordsRedisFailure(t *testing.T) {
 		t.Fatalf("close unused Redis address: %v", err)
 	}
 	cleanupStatusTestInstance(t, pool, addr)
+	clients := newRedisClients([]string{addr})
+	t.Cleanup(func() { closeRedisClients(clients) })
 
 	startedAt := time.Now().UTC()
-	err = collectOne(ctx, pool, addr)
+	err = collectOne(ctx, pool, clients[addr], addr)
 	if err == nil {
 		t.Fatal("collectOne returned nil for an unreachable Redis instance")
 	}

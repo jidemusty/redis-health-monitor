@@ -58,10 +58,20 @@ func redisAddrsFromEnv() ([]string, error) {
 // instancesHandler serves GET /api/instances. It lists the configured Redis
 // addresses and nothing else: it does not contact Redis or PostgreSQL, so the
 // list is configuration, not proof that the instance is reachable.
-func instancesHandler(addrs []string) http.HandlerFunc {
+func instancesHandler(pool *pgxpool.Pool, addrs []string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// r.Context() is canceled if the client disconnects, which also cancels the query.
+		statuses, err := queryInstanceStatuses(r.Context(), pool, addrs, time.Now().UTC())
+		if err != nil {
+			log.Printf("instances: %v", err)
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
+
+		// Only now that the query worked do we commit to a JSON response.
 		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(addrs); err != nil {
+		if err := json.NewEncoder(w).Encode(statuses); err != nil {
+			// The status line is already sent, so all we can do is log.
 			log.Printf("encode instances: %v", err)
 		}
 	}
@@ -102,6 +112,7 @@ func queryInstanceStatuses(ctx context.Context, pool *pgxpool.Pool, addrs []stri
 	defer rows.Close()
 
 	found := make(map[string]InstanceStatus, len(addrs))
+
 	for rows.Next() {
 		var (
 			name        string
@@ -109,14 +120,18 @@ func queryInstanceStatuses(ctx context.Context, pool *pgxpool.Pool, addrs []stri
 			lastSuccess *time.Time
 			lastError   *string
 		)
+
 		if err := rows.Scan(&name, &lastAttempt, &lastSuccess, &lastError); err != nil {
 			return nil, fmt.Errorf("scan instance status: %w", err)
 		}
+
 		lastAttempt = lastAttempt.UTC()
+
 		if lastSuccess != nil {
 			utc := lastSuccess.UTC()
 			lastSuccess = &utc
 		}
+
 		found[name] = InstanceStatus{
 			InstanceName:  name,
 			LastAttemptAt: &lastAttempt,
@@ -124,6 +139,7 @@ func queryInstanceStatuses(ctx context.Context, pool *pgxpool.Pool, addrs []stri
 			LastError:     lastError,
 		}
 	}
+
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("read instance status: %w", err)
 	}

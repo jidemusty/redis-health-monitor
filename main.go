@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"strconv"
 	"strings"
@@ -12,6 +13,29 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 )
+
+func newRedisClients(addrs []string) map[string]*redis.Client {
+	clients := make(map[string]*redis.Client, len(addrs))
+
+	for _, addr := range addrs {
+		clients[addr] = redis.NewClient(&redis.Options{
+			Addr:                  addr,
+			PoolSize:              1,
+			MaxActiveConns:        1,
+			ContextTimeoutEnabled: true,
+		})
+	}
+
+	return clients
+}
+
+func closeRedisClients(clients map[string]*redis.Client) {
+	for addr, c := range clients {
+		if err := c.Close(); err != nil {
+			log.Printf("close redis %s: %v", addr, err)
+		}
+	}
+}
 
 func parseUsedMemory(report string) (int64, error) {
 	for _, line := range strings.Split(report, "\n") {
@@ -45,14 +69,9 @@ const (
 // measurement. The Redis read and the insert share one check context with its
 // own deadline, derived from ctx, so a slow instance is abandoned after
 // checkTimeout without canceling ctx itself.
-func checkInstance(ctx context.Context, pool *pgxpool.Pool, addr string) error {
+func checkInstance(ctx context.Context, pool *pgxpool.Pool, client *redis.Client, addr string) error {
 	checkCtx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
-
-	client := redis.NewClient(&redis.Options{
-		Addr: addr,
-	})
-	defer client.Close()
 
 	report, err := client.Info(checkCtx, "memory").Result()
 	if err != nil {
@@ -90,16 +109,22 @@ func checkInstance(ctx context.Context, pool *pgxpool.Pool, addr string) error {
 //
 // It returns the collection error and the status-write error joined, so
 // neither hides the other. Both are nil if everything worked.
-func collectOne(ctx context.Context, pool *pgxpool.Pool, addr string) error {
+func collectOne(ctx context.Context, pool *pgxpool.Pool, client *redis.Client, addr string) error {
 	attemptedAt := time.Now().UTC()
 
-	collectErr := checkInstance(ctx, pool, addr)
+	collectErr := checkInstance(ctx, pool, client, addr)
 
 	statusCtx, cancel := context.WithTimeout(ctx, statusTimeout)
 	defer cancel()
 	statusErr := recordInstanceStatus(statusCtx, pool, addr, attemptedAt, collectErr)
 
 	return errors.Join(collectErr, statusErr)
+}
+
+func collectRound(ctx context.Context, pool *pgxpool.Pool, clients map[string]*redis.Client, addrs []string) error {
+	return collectAll(addrs, func(addr string) error {
+		return collectOne(ctx, pool, clients[addr], addr)
+	})
 }
 
 func run() error {
@@ -122,9 +147,10 @@ func run() error {
 	}
 	defer pool.Close()
 
-	return collectAll(addrs, func(addr string) error {
-		return collectOne(ctx, pool, addr)
-	})
+	clients := newRedisClients(addrs)
+	defer closeRedisClients(clients)
+
+	return collectRound(ctx, pool, clients, addrs)
 }
 
 func main() {
