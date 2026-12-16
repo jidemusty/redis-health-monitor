@@ -98,3 +98,45 @@ func TestInstancesHandler_ReturnsAllAddrsEvenIfRedisIsDown(t *testing.T) {
 		t.Errorf("body = %v, want %v", got, addrs)
 	}
 }
+
+func TestInstanceFreshness(t *testing.T) {
+	now := time.Date(2026, 12, 15, 20, 0, 0, 0, time.UTC)
+	recent := now.Add(-44 * time.Second)
+	atBoundary := now.Add(-45 * time.Second)
+	stale := now.Add(-45*time.Second - time.Nanosecond)
+
+	tests := []struct {
+		name          string
+		lastSuccessAt *time.Time
+		want          string
+	}{
+		{
+			name: "no successful collection",
+			want: "unavailable",
+		},
+		{
+			name:          "recent successful collection",
+			lastSuccessAt: &recent,
+			want:          "fresh",
+		},
+		{
+			name:          "exactly at stale threshold",
+			lastSuccessAt: &atBoundary,
+			want:          "fresh",
+		},
+		{
+			name:          "older than stale threshold",
+			lastSuccessAt: &stale,
+			want:          "stale",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := instanceFreshness(tt.lastSuccessAt, now); got != tt.want {
+				t.Errorf("instanceFreshness(%v, %s) = %q, want %q",
+					tt.lastSuccessAt, now, got, tt.want)
+			}
+		})
+	}
+}

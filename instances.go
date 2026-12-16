@@ -6,7 +6,40 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"time"
 )
+
+// freshWindow is how recent an instance's last success must be to count as fresh.
+const freshWindow = 45 * time.Second
+
+// Freshness value
+const (
+	freshnessFresh       = "fresh"
+	freshnessStale       = "stale"
+	freshnessUnavailable = "unavailable"
+)
+
+// instanceFreshness classifies how recent an instance's last successful check is.
+//
+//   - no success yet (nil)                 -> "unavailable"
+//   - success at most freshWindow ago      -> "fresh" (exactly freshWindow counts)
+//   - success more than freshWindow ago    -> "stale"
+//
+// It looks only at lastSuccessAt. Whether the latest attempt failed
+// (last_error) is separate information and is deliberately not an input. A
+// success time in the future, from clock skew, counts as fresh. now is a
+// parameter so callers and tests control the clock.
+func instanceFreshness(lastSuccessAt *time.Time, now time.Time) string {
+	if lastSuccessAt == nil {
+		return freshnessUnavailable
+	}
+
+	if now.Sub(*lastSuccessAt) <= freshWindow {
+		return freshnessFresh
+	}
+
+	return freshnessStale
+}
 
 // redisAddrsFromEnv returns the configured Redis addresses from REDIS_ADDRS.
 // It returns an error if the variable is unset or contains an invalid address.
