@@ -223,3 +223,85 @@ func TestCollectOne_RecordsRedisFailure(t *testing.T) {
 		t.Errorf("measurements = %d, want 0 after a Redis failure", measurementCount)
 	}
 }
+
+func TestCollectOne_RecordsStalledRedisFailure(t *testing.T) {
+	ctx, pool := newStatusTestPool(t)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen for fake Redis: %v", err)
+	}
+	addr := listener.Addr().String()
+	cleanupStatusTestInstance(t, pool, addr)
+
+	accepted := make(chan struct{})
+	releaseServer := make(chan struct{})
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		close(accepted)
+		<-releaseServer
+	}()
+	t.Cleanup(func() {
+		close(releaseServer)
+		if err := listener.Close(); err != nil {
+			t.Errorf("close fake Redis listener: %v", err)
+		}
+		select {
+		case <-serverDone:
+		case <-time.After(time.Second):
+			t.Error("fake Redis server goroutine did not stop")
+		}
+	})
+
+	clients := newRedisClients([]string{addr})
+	t.Cleanup(func() { closeRedisClients(clients) })
+
+	// Bound the test itself in case the client stops honoring checkTimeout.
+	ctx, cancel := context.WithTimeout(ctx, checkTimeout+5*time.Second)
+	defer cancel()
+
+	startedAt := time.Now()
+	err = collectOne(ctx, pool, clients[addr], addr)
+	elapsed := time.Since(startedAt)
+	if err == nil {
+		t.Fatal("collectOne returned nil for a stalled Redis instance")
+	}
+	if elapsed < checkTimeout-500*time.Millisecond {
+		t.Errorf("collectOne returned after %s, want it to reach the %s check deadline", elapsed, checkTimeout)
+	}
+	if elapsed > checkTimeout+statusTimeout+2*time.Second {
+		t.Errorf("collectOne took %s, want it bounded near the %s check deadline", elapsed, checkTimeout)
+	}
+	select {
+	case <-accepted:
+	default:
+		t.Fatal("fake Redis server did not accept the connection")
+	}
+
+	got := readStatus(t, ctx, pool, addr)
+	if got.lastAttemptAt.Before(startedAt) || got.lastAttemptAt.After(time.Now().UTC()) {
+		t.Errorf("last_attempt_at = %s, want a time during the collection attempt", got.lastAttemptAt)
+	}
+	if got.lastSuccessAt != nil {
+		t.Errorf("last_success_at = %s, want NULL", got.lastSuccessAt)
+	}
+	if got.lastError == nil || *got.lastError == "" {
+		t.Errorf("last_error = %v, want the Redis timeout", got.lastError)
+	}
+
+	var measurementCount int
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM measurements WHERE instance_name = $1`, addr,
+	).Scan(&measurementCount); err != nil {
+		t.Fatalf("count measurements: %v", err)
+	}
+	if measurementCount != 0 {
+		t.Errorf("measurements = %d, want 0 after a Redis timeout", measurementCount)
+	}
+}
