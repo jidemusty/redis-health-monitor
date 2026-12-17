@@ -15,6 +15,7 @@ import (
 )
 
 const usedMemoryMetric = "used_memory_bytes"
+const connectedClientsMetric = "connected_clients"
 
 func newRedisClients(addrs []string) map[string]*redis.Client {
 	clients := make(map[string]*redis.Client, len(addrs))
@@ -75,12 +76,17 @@ func checkInstance(ctx context.Context, pool *pgxpool.Pool, client *redis.Client
 	checkCtx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
 
-	report, err := client.Info(checkCtx, "memory").Result()
+	report, err := client.Info(checkCtx).Result()
 	if err != nil {
 		return err
 	}
 
-	used, err := parseInfoInt(report, "used_memory")
+	usedMemory, err := parseInfoInt(report, "used_memory")
+	if err != nil {
+		return err
+	}
+
+	connectedClients, err := parseInfoInt(report, "connected_clients")
 	if err != nil {
 		return err
 	}
@@ -90,14 +96,24 @@ func checkInstance(ctx context.Context, pool *pgxpool.Pool, client *redis.Client
 
 	_, err = pool.Exec(checkCtx,
 		`INSERT INTO measurements (instance_name, collected_at, metric_name, value)
-		 VALUES ($1, $2, $3, $4)`,
-		addr, measuredAt, usedMemoryMetric, used,
+		 VALUES ($1, $2, $3, $4),
+		        ($1, $2, $5, $6)`,
+		addr, measuredAt,
+		usedMemoryMetric, usedMemory,
+		connectedClientsMetric, connectedClients,
 	)
 	if err != nil {
 		return fmt.Errorf("insert measurement: %w", err)
 	}
 
-	fmt.Printf("%s instance=%s used_memory=%d\n", measuredAt.Format(time.RFC3339), addr, used)
+	fmt.Printf(
+		"%s instance=%s used_memory=%d connected_clients=%d\n",
+		measuredAt.Format(time.RFC3339),
+		addr,
+		usedMemory,
+		connectedClients,
+	)
+
 	return nil
 }
 
