@@ -9,22 +9,24 @@ import (
 )
 
 type Measurement struct {
-	InstanceName    string    `json:"instanceName"`
-	CollectedAt     time.Time `json:"collectedAt"`
-	UsedMemoryBytes int64     `json:"usedMemoryBytes"`
+	InstanceName string    `json:"instanceName"`
+	CollectedAt  time.Time `json:"collectedAt"`
+	MetricName   string    `json:"metricName"`
+	Value        int64     `json:"value"`
 }
 
-// queryMeasurements returns the readings for one instance with
+// queryMeasurements returns the readings for one instance and metric with
 // from <= collected_at < to, oldest first.
-func queryMeasurements(ctx context.Context, pool *pgxpool.Pool, instanceName string, from, to time.Time) ([]Measurement, error) {
+func queryMeasurements(ctx context.Context, pool *pgxpool.Pool, instanceName, metricName string, from, to time.Time) ([]Measurement, error) {
 	rows, err := pool.Query(ctx,
-		`SELECT instance_name, collected_at, used_memory_bytes
+		`SELECT instance_name, collected_at, metric_name, value
 		 FROM measurements
 		 WHERE instance_name = $1
-		   AND collected_at >= $2
-		   AND collected_at < $3
+		   AND metric_name = $2
+		   AND collected_at >= $3
+		   AND collected_at < $4
 		 ORDER BY collected_at`,
-		instanceName, from, to,
+		instanceName, metricName, from, to,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("query measurements: %w", err)
@@ -34,7 +36,7 @@ func queryMeasurements(ctx context.Context, pool *pgxpool.Pool, instanceName str
 	measurements := []Measurement{}
 	for rows.Next() {
 		var m Measurement
-		if err := rows.Scan(&m.InstanceName, &m.CollectedAt, &m.UsedMemoryBytes); err != nil {
+		if err := rows.Scan(&m.InstanceName, &m.CollectedAt, &m.MetricName, &m.Value); err != nil {
 			return nil, fmt.Errorf("scan measurement: %w", err)
 		}
 		m.CollectedAt = m.CollectedAt.UTC()

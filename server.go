@@ -26,17 +26,17 @@ func healthz(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprint(w, "ok")
 }
 
-// measurementsHandler serves GET /api/measurements?instance=&from=&to=.
+// measurementsHandler serves GET /api/measurements?instance=&metric=&from=&to=.
 func measurementsHandler(pool *pgxpool.Pool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		instance, from, to, err := parseHistoryQuery(r.URL.Query())
+		instance, metric, from, to, err := parseHistoryQuery(r.URL.Query())
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 
 		// r.Context() is canceled if the client disconnects, which also cancels the query.
-		measurements, err := queryMeasurements(r.Context(), pool, instance, from, to)
+		measurements, err := queryMeasurements(r.Context(), pool, instance, metric, from, to)
 		if err != nil {
 			// Log the detail; don't leak database internals to the client.
 			log.Printf("query measurements: %v", err)

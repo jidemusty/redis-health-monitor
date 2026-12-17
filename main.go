@@ -14,6 +14,8 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+const usedMemoryMetric = "used_memory_bytes"
+
 func newRedisClients(addrs []string) map[string]*redis.Client {
 	clients := make(map[string]*redis.Client, len(addrs))
 
@@ -87,9 +89,9 @@ func checkInstance(ctx context.Context, pool *pgxpool.Pool, client *redis.Client
 	measuredAt := time.Now().UTC()
 
 	_, err = pool.Exec(checkCtx,
-		`INSERT INTO measurements (instance_name, collected_at, used_memory_bytes)
-		 VALUES ($1, $2, $3)`,
-		addr, measuredAt, used,
+		`INSERT INTO measurements (instance_name, collected_at, metric_name, value)
+		 VALUES ($1, $2, $3, $4)`,
+		addr, measuredAt, usedMemoryMetric, used,
 	)
 	if err != nil {
 		return fmt.Errorf("insert measurement: %w", err)

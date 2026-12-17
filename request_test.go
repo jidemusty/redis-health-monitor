@@ -14,6 +14,7 @@ func TestParseHistoryQuery(t *testing.T) {
 	tests := []struct {
 		name        string
 		query       url.Values
+		wantMetric  string
 		wantErrPart string // empty means success is expected
 	}{
 		{
@@ -23,14 +24,27 @@ func TestParseHistoryQuery(t *testing.T) {
 				"from":     {"2026-12-15T10:00:00Z"},
 				"to":       {"2026-12-15T11:00:00Z"},
 			},
+			wantMetric: "used_memory_bytes",
 		},
 		{
 			name: "valid range with a UTC offset is the same instant",
 			query: url.Values{
 				"instance": {"local-redis"},
+				"metric":   {"connected_clients"},
 				"from":     {"2026-12-15T12:00:00+02:00"},
 				"to":       {"2026-12-15T13:00:00+02:00"},
 			},
+			wantMetric: "connected_clients",
+		},
+		{
+			name: "empty metric",
+			query: url.Values{
+				"instance": {"local-redis"},
+				"metric":   {""},
+				"from":     {"2026-12-15T10:00:00Z"},
+				"to":       {"2026-12-15T11:00:00Z"},
+			},
+			wantErrPart: `empty "metric"`,
 		},
 		{
 			name: "missing instance",
@@ -96,12 +110,12 @@ func TestParseHistoryQuery(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			instance, from, to, err := parseHistoryQuery(tt.query)
+			instance, metric, from, to, err := parseHistoryQuery(tt.query)
 
 			if tt.wantErrPart != "" {
 				if err == nil {
-					t.Fatalf("parseHistoryQuery() = (%q, %s, %s), want an error containing %q",
-						instance, from, to, tt.wantErrPart)
+					t.Fatalf("parseHistoryQuery() = (%q, %q, %s, %s), want an error containing %q",
+						instance, metric, from, to, tt.wantErrPart)
 				}
 
 				if !strings.Contains(err.Error(), tt.wantErrPart) {
@@ -117,6 +131,10 @@ func TestParseHistoryQuery(t *testing.T) {
 
 			if instance != "local-redis" {
 				t.Errorf("instance = %q, want %q", instance, "local-redis")
+			}
+
+			if metric != tt.wantMetric {
+				t.Errorf("metric = %q, want %q", metric, tt.wantMetric)
 			}
 
 			if !from.Equal(wantFrom) {
