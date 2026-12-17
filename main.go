@@ -39,23 +39,23 @@ func closeRedisClients(clients map[string]*redis.Client) {
 	}
 }
 
-func parseUsedMemory(report string) (int64, error) {
+func parseInfoInt(report, key string) (int64, error) {
 	for _, line := range strings.Split(report, "\n") {
 		line = strings.TrimSpace(line)
-		key, value, ok := strings.Cut(line, ":")
-		if !ok || key != "used_memory" {
+		k, value, ok := strings.Cut(line, ":")
+		if !ok || k != key {
 			continue
 		}
 
-		n, err := strconv.ParseInt(value, 10, 64)
+		n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
 		if err != nil {
-			return 0, fmt.Errorf("used_memory has invalid value %q: %w", value, err)
+			return 0, fmt.Errorf("%q has invalid value %q: %w", key, value, err)
 		}
 
 		return n, nil
 	}
 
-	return 0, fmt.Errorf("used_memory not found in report")
+	return 0, fmt.Errorf("%q not found in report", key)
 }
 
 const (
@@ -80,7 +80,7 @@ func checkInstance(ctx context.Context, pool *pgxpool.Pool, client *redis.Client
 		return err
 	}
 
-	used, err := parseUsedMemory(report)
+	used, err := parseInfoInt(report, "used_memory")
 	if err != nil {
 		return err
 	}
