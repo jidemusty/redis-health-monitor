@@ -14,8 +14,21 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-const usedMemoryMetric = "used_memory_bytes"
-const connectedClientsMetric = "connected_clients"
+const (
+	usedMemoryMetric       = "used_memory_bytes"
+	connectedClientsMetric = "connected_clients"
+	evictedKeysMetric      = "evicted_keys"
+	keyspaceHitsMetric     = "keyspace_hits"
+	keyspaceMissesMetric   = "keyspace_misses"
+)
+
+type redisMetrics struct {
+	UsedMemory       int64
+	ConnectedClients int64
+	EvictedKeys      int64
+	KeyspaceHits     int64
+	KeyspaceMisses   int64
+}
 
 func newRedisClients(addrs []string) map[string]*redis.Client {
 	clients := make(map[string]*redis.Client, len(addrs))
@@ -59,6 +72,37 @@ func parseInfoInt(report, key string) (int64, error) {
 	return 0, fmt.Errorf("%q not found in report", key)
 }
 
+func collectRedisMetrics(ctx context.Context, client *redis.Client) (redisMetrics, error) {
+	report, err := client.Info(ctx).Result()
+	if err != nil {
+		return redisMetrics{}, err
+	}
+
+	var metrics redisMetrics
+
+	fields := []struct {
+		key    string
+		target *int64
+	}{
+		{"used_memory", &metrics.UsedMemory},
+		{"connected_clients", &metrics.ConnectedClients},
+		{"evicted_keys", &metrics.EvictedKeys},
+		{"keyspace_hits", &metrics.KeyspaceHits},
+		{"keyspace_misses", &metrics.KeyspaceMisses},
+	}
+
+	for _, field := range fields {
+		value, err := parseInfoInt(report, field.key)
+		if err != nil {
+			return redisMetrics{}, err
+		}
+
+		*field.target = value
+	}
+
+	return metrics, nil
+}
+
 const (
 	// checkTimeout is the most time one instance's check (Redis read plus
 	// measurement insert) may take before it is abandoned and the loop moves on.
@@ -68,25 +112,15 @@ const (
 	statusTimeout = 2 * time.Second
 )
 
-// checkInstance reads used_memory from one Redis instance and stores the
-// measurement. The Redis read and the insert share one check context with its
+// checkInstance reads metrics from one Redis instance and stores them together.
+// The Redis read and the insert share one check context with its
 // own deadline, derived from ctx, so a slow instance is abandoned after
 // checkTimeout without canceling ctx itself.
 func checkInstance(ctx context.Context, pool *pgxpool.Pool, client *redis.Client, addr string) error {
 	checkCtx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
 
-	report, err := client.Info(checkCtx).Result()
-	if err != nil {
-		return err
-	}
-
-	usedMemory, err := parseInfoInt(report, "used_memory")
-	if err != nil {
-		return err
-	}
-
-	connectedClients, err := parseInfoInt(report, "connected_clients")
+	metrics, err := collectRedisMetrics(checkCtx, client)
 	if err != nil {
 		return err
 	}
@@ -97,21 +131,30 @@ func checkInstance(ctx context.Context, pool *pgxpool.Pool, client *redis.Client
 	_, err = pool.Exec(checkCtx,
 		`INSERT INTO measurements (instance_name, collected_at, metric_name, value)
 		 VALUES ($1, $2, $3, $4),
-		        ($1, $2, $5, $6)`,
+		        ($1, $2, $5, $6),
+		        ($1, $2, $7, $8),
+		        ($1, $2, $9, $10),
+		        ($1, $2, $11, $12)`,
 		addr, measuredAt,
-		usedMemoryMetric, usedMemory,
-		connectedClientsMetric, connectedClients,
+		usedMemoryMetric, metrics.UsedMemory,
+		connectedClientsMetric, metrics.ConnectedClients,
+		evictedKeysMetric, metrics.EvictedKeys,
+		keyspaceHitsMetric, metrics.KeyspaceHits,
+		keyspaceMissesMetric, metrics.KeyspaceMisses,
 	)
 	if err != nil {
 		return fmt.Errorf("insert measurement: %w", err)
 	}
 
 	fmt.Printf(
-		"%s instance=%s used_memory=%d connected_clients=%d\n",
+		"%s instance=%s used_memory=%d connected_clients=%d evicted_keys=%d keyspace_hits=%d keyspace_misses=%d\n",
 		measuredAt.Format(time.RFC3339),
 		addr,
-		usedMemory,
-		connectedClients,
+		metrics.UsedMemory,
+		metrics.ConnectedClients,
+		metrics.EvictedKeys,
+		metrics.KeyspaceHits,
+		metrics.KeyspaceMisses,
 	)
 
 	return nil
@@ -134,6 +177,7 @@ func collectOne(ctx context.Context, pool *pgxpool.Pool, client *redis.Client, a
 
 	statusCtx, cancel := context.WithTimeout(ctx, statusTimeout)
 	defer cancel()
+
 	statusErr := recordInstanceStatus(statusCtx, pool, addr, attemptedAt, collectErr)
 
 	return errors.Join(collectErr, statusErr)
@@ -183,6 +227,7 @@ func main() {
 		err = fmt.Errorf("unknown arguments %q: expected no arguments (collect) or \"serve\"",
 			strings.Join(os.Args[1:], " "))
 	}
+
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)

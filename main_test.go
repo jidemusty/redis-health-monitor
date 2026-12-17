@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net"
 	"testing"
 	"time"
@@ -121,7 +122,8 @@ func TestCheckInstance_StoresEachMetricWithSameTimestamp(t *testing.T) {
 	cleanupStatusTestInstance(t, pool, instance)
 
 	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
-	client.AddHook(infoReplyHook{report: "used_memory:1825760\r\nconnected_clients:3\r\n"})
+	client.AddHook(infoReplyHook{report: "used_memory:1825760\r\nconnected_clients:3\r\n" +
+		"evicted_keys:0\r\nkeyspace_hits:917\r\nkeyspace_misses:42\r\n"})
 	t.Cleanup(func() {
 		if err := client.Close(); err != nil {
 			t.Errorf("close Redis client: %v", err)
@@ -135,8 +137,7 @@ func TestCheckInstance_StoresEachMetricWithSameTimestamp(t *testing.T) {
 	rows, err := pool.Query(ctx,
 		`SELECT collected_at, metric_name, value
 		 FROM measurements
-		 WHERE instance_name = $1
-		 ORDER BY metric_name`,
+		 WHERE instance_name = $1`,
 		instance,
 	)
 	if err != nil {
@@ -160,16 +161,22 @@ func TestCheckInstance_StoresEachMetricWithSameTimestamp(t *testing.T) {
 		t.Fatalf("read measurements: %v", err)
 	}
 
-	if got := len(measurements); got != 2 {
-		t.Fatalf("stored %d metrics, want 2: %v", got, measurements)
+	want := map[string]int64{
+		"used_memory_bytes": 1825760,
+		"connected_clients": 3,
+		"evicted_keys":      0,
+		"keyspace_hits":     917,
+		"keyspace_misses":   42,
 	}
-	if got := measurements[usedMemoryMetric]; got != 1825760 {
-		t.Errorf("%s = %d, want 1825760", usedMemoryMetric, got)
+	if !maps.Equal(measurements, want) {
+		t.Errorf("stored metrics = %v, want %v", measurements, want)
 	}
-	if got := measurements[connectedClientsMetric]; got != 3 {
-		t.Errorf("%s = %d, want 3", connectedClientsMetric, got)
+	if len(timestamps) != len(want) {
+		t.Fatalf("stored %d rows, want %d", len(timestamps), len(want))
 	}
-	if len(timestamps) != 2 || !timestamps[0].Equal(timestamps[1]) {
-		t.Errorf("collected_at values = %v, want one shared timestamp", timestamps)
+	for _, timestamp := range timestamps[1:] {
+		if !timestamp.Equal(timestamps[0]) {
+			t.Fatalf("collected_at values = %v, want one shared timestamp", timestamps)
+		}
 	}
 }
