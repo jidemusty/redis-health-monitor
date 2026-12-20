@@ -1,5 +1,13 @@
 # redis-health-monitor
 
+## HTTP listen address
+
+`go run . serve` reads `LISTEN_ADDR` from the process environment. If it is unset
+or empty, the service listens on `127.0.0.1:8080`. For container runs, pass
+`LISTEN_ADDR=0.0.0.0:8080` to let other containers reach the API without publishing
+the port to the host. A Compose `.env` entry is used for interpolation; the
+service's `environment` section must pass the value to the container.
+
 ## Measurement history
 
 `GET /api/measurements?instance=127.0.0.1:6380&metric=used_memory_bytes&from=2026-12-17T00:00:00Z&to=2026-12-17T01:00:00Z`

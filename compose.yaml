@@ -25,5 +25,32 @@ services:
     ports:
       - "127.0.0.1:6382:6379"
 
+  monitor:
+    image: golang:1.27.4
+    working_dir: /app
+    command: ["go", "run", ".", "serve"]
+    volumes:
+      - .:/app
+    environment:
+      DATABASE_URL: "postgres://monitor:${POSTGRES_PASSWORD}@db:5432/redis_health?sslmode=disable"
+      REDIS_ADDRS: "redis1:6379,redis2:6379,redis3:6379"
+      LISTEN_ADDR: "${LISTEN_ADDR:-0.0.0.0:8080}"
+    depends_on:
+      - db
+      - redis1
+      - redis2
+      - redis3
+
+  grafana:
+    image: grafana/grafana:13.2.4
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      GF_PLUGINS_ALLOW_LOADING_UNSIGNED_PLUGINS: redis-health-datasource
+    volumes:
+      - ../redis-health-grafana-datasource/dist:/var/lib/grafana/plugins/redis-health-datasource
+    depends_on:
+      - monitor
+
 volumes:
   pgdata:

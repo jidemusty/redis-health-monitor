@@ -16,7 +16,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const listenAddr = "127.0.0.1:8080"
+const defaultListenAddr = "127.0.0.1:8080"
+
+func listenAddrFromEnv() string {
+	if addr := os.Getenv("LISTEN_ADDR"); addr != "" {
+		return addr
+	}
+	return defaultListenAddr
+}
 
 // healthz is a liveness check: it only shows that this HTTP server is
 // responding. It does not check Redis or PostgreSQL, so a 200 here does not
@@ -160,7 +167,7 @@ func serve() error {
 	mux.HandleFunc("GET /api/instances", instancesHandler(pool, addrs))
 
 	srv := &http.Server{
-		Addr:              listenAddr,
+		Addr:              listenAddrFromEnv(),
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
