@@ -57,6 +57,33 @@ install). Add the **Redis Health** data source, set its URL to `http://monitor:8
 and click **Save & test**. In Explore, select `redis1:6379` and **Used memory (bytes)**.
 If the database is new, give the collector a few seconds to write the first reading.
 
+## Start again later
+
+To keep the containers, Grafana settings, and history, stop and restart the stack:
+
+```sh
+docker compose stop
+docker compose start
+```
+
+If you ran `docker compose down`, the PostgreSQL volume and history remain. Run
+`docker compose up -d`; you may need to add the data source in Grafana again,
+because this Compose setup does not persist Grafana's settings.
+
+If you ran `docker compose down -v`, the PostgreSQL volume and history are gone.
+Recreate the database tables before starting the full stack:
+
+```sh
+docker compose up -d db redis1 redis2 redis3
+docker compose exec db pg_isready -h 127.0.0.1
+docker compose exec -T db psql -U monitor -d redis_health -v ON_ERROR_STOP=1 < schema.sql
+docker compose up -d
+```
+
+Wait for `pg_isready` to report that PostgreSQL is accepting connections before
+running the schema command. The `.env` file and plugin `dist/` directory remain;
+rebuild the plugin only if its code changed.
+
 ## Try an outage
 
 Stop one Redis instance:
